@@ -9,9 +9,11 @@ from aiogram.enums import ParseMode
 from aiogram.types import Message
 from aiogram.types import ReplyKeyboardRemove
 from aiogram.client.default import DefaultBotProperties
-from websockets import connect
+import socketio
 from dotenv import load_dotenv
+import jwt
 
+sio = socketio.AsyncClient()
 load_dotenv()
 
 API_TOKEN = os.getenv('API_TOKEN')
@@ -28,6 +30,26 @@ bot = Bot(
 dp = Dispatcher()
 
 user_tokens = {}
+sub_to_telegram = {}
+
+@sio.event
+async def connect():
+    logging.info("Connected to server.")
+
+@sio.event
+async def disconnect():
+    logging.info("Disconnected from server.")
+
+@sio.on("question")
+async def handle_question(data):
+    logging.info(f"Received question event: {data}")
+    await bot.send_message(chat_id=sub_to_telegram.get(data['user_id']), text="Ваш запит отримано. Очікуйте на відповідь.")
+    
+@sio.on("answer")
+async def handle_answer(data):
+    logging.info(f"Received answer event: {data}")
+    parsed_data = json.loads(data)
+    await bot.send_message(chat_id=sub_to_telegram.get(parsed_data['user_id']), text=format_answer(parsed_data))
 
 def translate_direction_to_uk(speciality: str) -> str:
     translations = {
@@ -131,30 +153,31 @@ async def get_jwt_token(telegram_id: int) -> str:
             }) as resp:
             if resp.status == 201 or resp.status == 200:
                 data = await resp.json()
-                return data["access_token"]
+                token =  data["access_token"]
+
+                try:
+                    # Decode the JWT token to extract the sub
+                    decoded = jwt.decode(token, options={"verify_signature": False})
+                    sub = decoded.get("sub")
+                    if sub:
+                        sub_to_telegram[sub] = telegram_id
+                        logging.info(f"Mapped sub {sub} to telegram_id {telegram_id}")
+                except Exception as e:
+                    logging.error(f"Failed to decode token: {e}")
+
+                return token
             else:
                 logging.error("Auth failed")
                 return None
 
-async def websocket_ask_question(jwt_token, question, telegram_id):
-    async with connect(f"{WS_URL}&token={jwt_token}") as ws:
-        # Socket.IO protocol opening handshake
-        await ws.send("40")  # open connection
-        await asyncio.sleep(1)  # wait for ack
+async def connect_to_backend(jwt_token):
+    await sio.connect(f"ws://{BACKEND_URL}?token={jwt_token}")
 
-        msg = f'42["question", {json.dumps(question)}]'
-        await ws.send(msg)
-
-        while True:
-            response = await ws.recv()
-            if response.startswith("42"):
-                data = json.loads(response[2:])
-                event, message = data
-                if event == "answer":
-                    logging.log(logging.INFO, data) 
-                    answer = format_answer(json.loads(message))
-                    logging.log(logging.INFO, answer)
-                    return answer
+async def send_question(jwt_token, question):
+    if(not sio.connected):
+        await connect_to_backend(jwt_token)
+    await sio.emit("question", question)
+    # await sio.wait()
 
 @dp.message(CommandStart())
 async def handle_start(message: Message):
@@ -179,8 +202,7 @@ async def handle_message(message: Message):
         user_tokens[telegram_id] = token
 
     try:
-        answer = await websocket_ask_question(token, question, telegram_id)
-        await message.answer(answer or "No response from model.")
+        await send_question(token, question)
         
     except Exception as e:
         logging.exception(e)

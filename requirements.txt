@@ -1,4 +1,5 @@
 aiohttp
-websockets
+python-socketio[asyncio_client]
 aiogram
+pyjwt
 dotenv
